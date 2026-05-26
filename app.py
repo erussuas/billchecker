@@ -116,16 +116,69 @@ def window_label(mode: str, year: int | None, quarter: str | None) -> str:
     return f"{quarter} {year}"
 
 
+def find_header_row(uploaded_file, max_scan: int = 30) -> int:
+    """
+    Scan the first max_scan rows and return the index of the row that looks
+    most like a header (most non-empty, non-numeric string cells).
+    Returns 0 if nothing better is found.
+    """
+    name = uploaded_file.name.lower()
+    uploaded_file.seek(0)
+    try:
+        if name.endswith(".csv"):
+            # Read raw lines, score each
+            import io
+            raw = uploaded_file.read().decode("utf-8", errors="replace")
+            uploaded_file.seek(0)
+            lines = raw.splitlines()
+            best_row, best_score = 0, -1
+            for i, line in enumerate(lines[:max_scan]):
+                cells = line.split(",")
+                score = sum(
+                    1 for c in cells
+                    if c.strip() and not c.strip().lstrip("-").replace(".", "").isdigit()
+                )
+                if score > best_score:
+                    best_score, best_row = score, i
+            return best_row
+        else:
+            # Excel: use openpyxl to peek at rows
+            from openpyxl import load_workbook
+            uploaded_file.seek(0)
+            wb = load_workbook(uploaded_file, read_only=True, data_only=True)
+            ws = wb.active
+            best_row, best_score = 0, -1
+            for i, row in enumerate(ws.iter_rows(max_row=max_scan, values_only=True)):
+                score = sum(
+                    1 for c in row
+                    if c is not None and isinstance(c, str) and c.strip()
+                )
+                if score > best_score:
+                    best_score, best_row = score, i
+            wb.close()
+            uploaded_file.seek(0)
+            return best_row
+    except Exception:
+        uploaded_file.seek(0)
+        return 0
+
+
 def read_upload(uploaded_file) -> pd.DataFrame | None:
     if uploaded_file is None:
         return None
     name = uploaded_file.name.lower()
     try:
+        header_row = find_header_row(uploaded_file, max_scan=30)
+        uploaded_file.seek(0)
         if name.endswith(".csv"):
-            df = pd.read_csv(uploaded_file, low_memory=False)
+            df = pd.read_csv(uploaded_file, header=header_row, low_memory=False)
         else:
-            df = pd.read_excel(uploaded_file, engine="openpyxl")
+            engine = "xlrd" if name.endswith(".xls") else "openpyxl"
+            df = pd.read_excel(uploaded_file, header=header_row, engine=engine)
         df.columns = [str(c).strip() for c in df.columns]
+        # Drop completely empty rows and columns
+        df = df.dropna(how="all").reset_index(drop=True)
+        df = df.loc[:, df.columns.str.strip() != ""]
         return df
     except Exception as e:
         st.error(f"Error reading {uploaded_file.name}: {e}")
